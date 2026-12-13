@@ -3,10 +3,14 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import type { CardSnapshot } from '../src/contract';
 import { sha256Hex } from '../src/crypto';
-import { pullReviews, reviewCard, sendReviewReplies, type ReviewsConfig } from '../src/reviews';
+import type { RakazoReviewItem } from '../src/inbox';
+import { handleRakazoMcp } from '../src/rakazoMcp';
+import { pullReviews, replyToStoreReview, reviewCard, sendReviewReplies, type ReviewsConfig } from '../src/reviews';
 import { signJwt } from '../src/stores/jwt';
 import type { StoreReview } from '../src/stores/review';
 import { ADMIN_SECRET, call, createToken, inbox, respond } from './helpers';
+
+const RAKAZO_TOKEN = 'test-rakazo-reviews-token';
 
 // Review cards expire on the real clock, so a fixed date here goes stale.
 const NOW = Date.now();
@@ -196,6 +200,184 @@ describe('store reviews', () => {
     expect(reviewCard(review, 'Scryve', NOW)).toMatchObject({ phase: `review:${at(HOUR)}`, push: 'alert' });
     expect(reviewCard({ ...review, reply: { text: 'thanks' } }, 'Scryve', NOW).phase).toBe(`review:${at(HOUR)}`);
     expect(reviewCard({ ...review, updatedAt: at(3 * 24 * HOUR) }, 'Scryve', NOW).push).toBe('none');
+  });
+
+  it('queues unreplied recent reviews for Rakazo, skips old/replied ones, and acks without dropping newer edits', async () => {
+    expect((await call('/rakazo/reviews/pending')).status).toBe(401);
+    expect((await call('/rakazo/reviews/pending', { token: 'wrong' })).status).toBe(401);
+
+    const freshTs = at(30 * 60 * 1000);
+    const editedTs = at(10 * 60 * 1000);
+    stores(
+      (url) =>
+        url.pathname === '/v1/apps/111/customerReviews'
+          ? Response.json({
+              data: [
+                { id: 'r-fresh', type: 'customerReviews', attributes: { rating: 1, title: 'Crashes', body: 'On startup', reviewerNickname: 'sam', createdDate: freshTs, territory: 'USA' }, relationships: { response: { data: null } } },
+                { id: 'r-old', type: 'customerReviews', attributes: { rating: 2, title: 'Old', body: 'Backlog', createdDate: at(4 * 24 * HOUR) }, relationships: { response: { data: null } } },
+                { id: 'r-replied', type: 'customerReviews', attributes: { rating: 5, title: 'Nice', body: 'Good', createdDate: freshTs }, relationships: { response: { data: { id: 'resp-1', type: 'customerReviewResponses' } } } },
+              ],
+              included: [{ id: 'resp-1', type: 'customerReviewResponses', attributes: { responseBody: 'Thanks!', state: 'PUBLISHED' } }],
+            })
+          : undefined,
+      (url) =>
+        url.pathname === '/androidpublisher/v3/applications/com.example.app/reviews'
+          ? Response.json({ reviews: [] })
+          : undefined,
+    );
+    await pullReviews(inbox(), config, NOW);
+
+    const pendingRes = await call('/rakazo/reviews/pending', { token: RAKAZO_TOKEN });
+    expect(pendingRes.status).toBe(200);
+    const { reviews } = await pendingRes.json<{ reviews: RakazoReviewItem[] }>();
+    const fresh = reviews.find((item) => item.reviewKey === 'appstore:111:r-fresh');
+    expect(fresh).toMatchObject({
+      kind: 'store_review',
+      store: 'appstore',
+      storeName: 'App Store',
+      app: 'Scryve',
+      rating: 1,
+      maxReplyLength: 5970,
+      replyTool: 'reply_to_app_store_review',
+      updatedAt: freshTs,
+    });
+    expect(reviews.some((item) => item.reviewKey === 'appstore:111:r-old')).toBe(false);
+    expect(reviews.some((item) => item.reviewKey === 'appstore:111:r-replied')).toBe(false);
+
+    // Acking a stale timestamp keeps a newer edit queued; acking the current timestamp clears it.
+    await inbox().queueRakazoReview({ ...fresh!, updatedAt: editedTs, text: 'Still crashes' }, { alreadyReplied: false, isBacklog: false });
+    // Passing 48 hours while still undelivered must NOT drop the pending review.
+    await inbox().queueRakazoReview({ ...fresh!, updatedAt: editedTs, text: 'Still crashes' }, { alreadyReplied: false, isBacklog: true });
+    expect((await call('/rakazo/reviews/delivered', { token: RAKAZO_TOKEN, body: { reviewKey: 'appstore:111:r-fresh', updatedAt: freshTs } })).status).toBe(204);
+    const afterStaleAck = await (await call('/rakazo/reviews/pending', { token: RAKAZO_TOKEN })).json<{ reviews: RakazoReviewItem[] }>();
+    expect(afterStaleAck.reviews.find((item) => item.reviewKey === 'appstore:111:r-fresh')?.updatedAt).toBe(editedTs);
+
+    expect((await call('/rakazo/reviews/delivered', { token: RAKAZO_TOKEN, body: { reviewKey: 'appstore:111:r-fresh', updatedAt: editedTs } })).status).toBe(204);
+    const afterCurrentAck = await (await call('/rakazo/reviews/pending', { token: RAKAZO_TOKEN })).json<{ reviews: RakazoReviewItem[] }>();
+    expect(afterCurrentAck.reviews.some((item) => item.reviewKey === 'appstore:111:r-fresh')).toBe(false);
+  });
+
+  it('serves Streamable HTTP MCP tools and syncs store replies back to Apollo cards', async () => {
+    // Rejects browser cross-origin calls, malformed JSON-RPC IDs, and unsupported header versions.
+    expect((await call('/rakazo/mcp', { token: RAKAZO_TOKEN, headers: { origin: 'https://evil.test' }, body: { jsonrpc: '2.0', id: 1, method: 'ping' } })).status).toBe(403);
+    expect((await call('/rakazo/mcp', { token: RAKAZO_TOKEN, body: { jsonrpc: '2.0', id: null, method: 'ping' } })).status).toBe(400);
+    expect((await call('/rakazo/mcp', { token: RAKAZO_TOKEN, body: { jsonrpc: '2.0', id: 1.5, method: 'ping' } })).status).toBe(400);
+    expect((await call('/rakazo/mcp', { token: RAKAZO_TOKEN, headers: { 'mcp-protocol-version': '1999-01-01' }, body: { jsonrpc: '2.0', id: 1, method: 'ping' } })).status).toBe(400);
+
+    const initRes = await call('/rakazo/mcp', {
+      token: RAKAZO_TOKEN,
+      body: { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } },
+    });
+    expect(initRes.status).toBe(200);
+    expect(await initRes.json()).toMatchObject({
+      jsonrpc: '2.0',
+      id: 1,
+      result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } },
+    });
+
+    // Negotiates unsupported initialize version down to default instead of echoing arbitrary text.
+    const negRes = await call('/rakazo/mcp', {
+      token: RAKAZO_TOKEN,
+      body: { jsonrpc: '2.0', id: 10, method: 'initialize', params: { protocolVersion: 'bogus-version' } },
+    });
+    expect((await negRes.json<{ result: { protocolVersion: string } }>()).result.protocolVersion).toBe('2025-03-26');
+
+    const notifyRes = await call('/rakazo/mcp', {
+      token: RAKAZO_TOKEN,
+      body: { jsonrpc: '2.0', method: 'notifications/initialized' },
+    });
+    expect(notifyRes.status).toBe(202);
+
+    // Supports JSON-RPC batches.
+    const batchRes = await call('/rakazo/mcp', {
+      token: RAKAZO_TOKEN,
+      body: [
+        { jsonrpc: '2.0', id: 11, method: 'ping' },
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+      ],
+    });
+    expect(batchRes.status).toBe(200);
+    expect(await batchRes.json()).toEqual([{ jsonrpc: '2.0', id: 11, result: {} }]);
+
+    const listRes = await call('/rakazo/mcp', {
+      token: RAKAZO_TOKEN,
+      body: { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+    });
+    const listed = await listRes.json<{ result: { tools: Array<{ name: string; inputSchema: { properties: { body: { maxLength: number } } } }> } }>();
+    expect(listed.result.tools.map((tool) => [tool.name, tool.inputSchema.properties.body.maxLength])).toEqual([
+      ['reply_to_app_store_review', 5970],
+      ['reply_to_google_play_review', 350],
+    ]);
+
+    // Store mismatch, unknown review IDs (preventing cross-app App Store replies), and over-length replies fail cleanly.
+    expect(await replyToStoreReview(inbox(), config, { expectedStore: 'play', reviewKey: 'appstore:111:a1', body: 'hi' }, NOW)).toEqual({
+      ok: false,
+      error: 'Expected a Google Play reviewKey, got App Store.',
+    });
+    expect(await replyToStoreReview(inbox(), config, { expectedStore: 'appstore', reviewKey: 'appstore:111:foreign-review-id', body: 'hi' }, NOW)).toEqual({
+      ok: false,
+      error: 'Review appstore:111:foreign-review-id is not a known review for Scryve.',
+    });
+    expect(await replyToStoreReview(inbox(), config, { expectedStore: 'play', reviewKey: 'play:com.example.app:p1', body: 'x'.repeat(351) }, NOW)).toEqual({
+      ok: false,
+      error: 'Google Play replies are at most 350 characters (got 351).',
+    });
+
+    // Valid MCP reply posts to Google Play, clears Rakazo pending, and updates the Apollo card.
+    let postedPlayBody: unknown;
+    stores(
+      (url) =>
+        url.pathname === '/v1/apps/111/customerReviews'
+          ? Response.json({ data: [] })
+          : undefined,
+      (url) =>
+        url.pathname === '/androidpublisher/v3/applications/com.example.app/reviews'
+          ? Response.json({ reviews: [playReview('p-mcp', { text: 'Need help' })] })
+          : undefined,
+      (url, init) => (url.pathname.endsWith('/reviews/p-mcp:reply') ? ((postedPlayBody = JSON.parse(String(init?.body))), Response.json({ result: {} })) : undefined),
+      (url) =>
+        url.pathname.endsWith('/reviews/p-mcp')
+          ? Response.json({
+              ...playReview('p-mcp', { text: 'Need help' }),
+              comments: [
+                playReview('p-mcp', { text: 'Need help' }).comments[0],
+                { developerComment: { text: 'Fixed in 2.3!', lastModified: { seconds: seconds(0) } } },
+              ],
+            })
+          : undefined,
+    );
+    await pullReviews(inbox(), config, NOW);
+
+    const directRes = await handleRakazoMcp(
+      new Request('https://cloud.test/rakazo/mcp', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: {
+            name: 'reply_to_google_play_review',
+            arguments: { reviewKey: 'play:com.example.app:p-mcp', body: 'Fixed in 2.3!' },
+          },
+        }),
+      }),
+      {
+        REVIEW_APPS: JSON.stringify(config.apps),
+        REVIEWS_TOKEN: await createToken('producer', 'mcp-test-reviews'),
+        GOOGLE_SERVICE_ACCOUNT: JSON.stringify(config.play),
+      } as unknown as Env,
+      inbox(),
+    );
+    expect(directRes.status).toBe(200);
+    expect(await directRes.json()).toMatchObject({
+      jsonrpc: '2.0',
+      id: 3,
+      result: { content: [{ type: 'text', text: expect.stringContaining('Posted reply') }] },
+    });
+    expect(postedPlayBody).toEqual({ replyText: 'Fixed in 2.3!' });
+    expect((await byKey('play:com.example.app:p-mcp')).kind).toBe('update');
+    expect((await inbox().listRakazoReviews()).some((item) => item.reviewKey === 'play:com.example.app:p-mcp')).toBe(false);
   });
 });
 

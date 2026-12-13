@@ -4,7 +4,7 @@
 
 import type { CardInput, InboxEvent } from './contract';
 import { sha256Hex } from './crypto';
-import type { Inbox } from './inbox';
+import type { Inbox, RakazoReviewItem } from './inbox';
 import { getAppStoreReview, listAppStoreReviews, replyOnAppStore, type AppStoreKey } from './stores/appStore';
 import { getPlayReview, listPlayReviews, replyOnPlay, type ServiceAccount } from './stores/googlePlay';
 import { REPLY_LIMIT, StoreError, type Store, type StoreApp, type StoreReview } from './stores/review';
@@ -95,6 +95,36 @@ async function upsert(inbox: InboxStub, config: ReviewsConfig, card: CardInput) 
 }
 
 const problemKey = (key: string) => `reviews.problem.${key}`;
+const directReplyAtKey = (key: string) => `reviews.directReplyAt.${key}`;
+
+const REPLY_TOOLS: Record<Store, RakazoReviewItem['replyTool']> = {
+  appstore: 'reply_to_app_store_review',
+  play: 'reply_to_google_play_review',
+};
+
+export function rakazoReviewItem(review: StoreReview, appName: string): RakazoReviewItem {
+  return {
+    kind: 'store_review',
+    reviewKey: reviewKey(review),
+    store: review.store,
+    storeName: STORE_NAMES[review.store],
+    app: appName,
+    appId: review.appId,
+    reviewId: review.id,
+    rating: review.rating,
+    stars: stars(review.rating),
+    ...(review.title ? { title: review.title } : {}),
+    text: review.text,
+    ...(review.originalText ? { originalText: review.originalText } : {}),
+    ...(review.author ? { author: review.author } : {}),
+    ...(review.appVersion ? { appVersion: review.appVersion } : {}),
+    ...(review.device ? { device: review.device } : {}),
+    ...(review.locale ? { locale: review.locale } : {}),
+    updatedAt: review.updatedAt,
+    maxReplyLength: REPLY_LIMIT[review.store],
+    replyTool: REPLY_TOOLS[review.store],
+  };
+}
 
 /** Pulls every configured store and upserts a card per recent review. One failing store doesn't stop the others. */
 export async function pullReviews(inbox: InboxStub, config: ReviewsConfig, now = Date.now()) {
@@ -107,15 +137,24 @@ export async function pullReviews(inbox: InboxStub, config: ReviewsConfig, now =
       if (!appId) continue;
       try {
         for (const review of await list(appId)) {
-          if (now - Date.parse(review.updatedAt) > KEEP_FOR) continue;
+          const age = now - Date.parse(review.updatedAt);
+          if (age > KEEP_FOR) continue;
           const problem = await inbox.jobText(problemKey(reviewKey(review)));
           await upsert(inbox, config, reviewCard(review, app.name, now, problem));
+          const replyCoversReview = Boolean(
+            review.reply && (!review.reply.at || Date.parse(review.reply.at) >= Date.parse(review.updatedAt)),
+          );
+          await inbox.queueRakazoReview(rakazoReviewItem(review, app.name), {
+            alreadyReplied: replyCoversReview,
+            isBacklog: age > PUSH_WITHIN,
+          });
         }
       } catch (cause) {
         console.error(`reviews: ${store} ${appId} pull failed`, cause);
       }
     }
   }
+  await inbox.pruneRakazoReviews(now - KEEP_FOR);
 }
 
 /** Store outages and dropped connections. Anything else, like a refused reply or a bad key, won't fix itself by waiting. */
@@ -136,7 +175,11 @@ async function sendReply(inbox: InboxStub, config: ReviewsConfig, event: ReplyEv
   const app = target && config.apps.find((candidate) => (target.store === 'appstore' ? candidate.appStore : candidate.play) === target.appId);
   const text = event.text?.trim();
   if (!target || !app || !text) return true;
+  // A newer direct reply from Rakazo supersedes any older queued Apollo reply event.
+  const lastDirectAt = await inbox.jobNumber(directReplyAtKey(event.key));
+  if (lastDirectAt !== undefined && Date.parse(event.at) <= lastDirectAt) return true;
   const connected = target.store === 'appstore' ? config.appStore : config.play;
+  const pendingBefore = (await inbox.listRakazoReviews()).find((item) => item.reviewKey === event.key)?.updatedAt;
   let problem: string | undefined;
   try {
     if (!connected) problem = `Not sent: ${STORE_NAMES[target.store]} isn't connected to Apollo.`;
@@ -158,7 +201,82 @@ async function sendReply(inbox: InboxStub, config: ReviewsConfig, event: ReplyEv
   } catch (cause) {
     console.error(`reviews: refreshing ${event.key} failed`, cause);
   }
+  if (!problem) await inbox.clearRakazoReviewPending(event.key, pendingBefore);
   return true;
+}
+
+export type DirectReplyResult =
+  | { ok: true; message: string }
+  | { ok: false; error: string };
+
+/**
+ * Posts a reply straight to App Store or Google Play (called by the Rakazo MCP
+ * endpoint) and refreshes the matching Apollo card so both apps stay in sync.
+ */
+export async function replyToStoreReview(
+  inbox: InboxStub,
+  config: ReviewsConfig,
+  input: { expectedStore: Store; reviewKey: string; body: string },
+  now = Date.now(),
+): Promise<DirectReplyResult> {
+  const target = parseKey(input.reviewKey);
+  if (!target) return { ok: false, error: 'Invalid reviewKey format.' };
+  if (target.store !== input.expectedStore) {
+    return {
+      ok: false,
+      error: `Expected a ${STORE_NAMES[input.expectedStore]} reviewKey, got ${STORE_NAMES[target.store]}.`,
+    };
+  }
+  const app = config.apps.find((candidate) => (target.store === 'appstore' ? candidate.appStore : candidate.play) === target.appId);
+  if (!app) return { ok: false, error: `Unknown app ${target.appId} for ${STORE_NAMES[target.store]}.` };
+  const text = input.body.trim();
+  if (!text) return { ok: false, error: 'Reply body cannot be empty.' };
+  if (text.length > REPLY_LIMIT[target.store]) {
+    return {
+      ok: false,
+      error: `${STORE_NAMES[target.store]} replies are at most ${REPLY_LIMIT[target.store]} characters (got ${text.length}).`,
+    };
+  }
+  const connected = target.store === 'appstore' ? config.appStore : config.play;
+  if (!connected) return { ok: false, error: `${STORE_NAMES[target.store]} isn't connected to Apollo.` };
+
+  // App Store Connect replies take only reviewId, so require the review card pulled for this app.
+  if (!(await inbox.hasReviewCard(input.reviewKey))) {
+    return { ok: false, error: `Review ${input.reviewKey} is not a known review for ${app.name}.` };
+  }
+
+  if (!(await inbox.takeJobLease(LEASE, LEASE_MS))) {
+    return { ok: false, error: 'Another review reply sync is in progress; please try again.' };
+  }
+  try {
+    const pendingBefore = (await inbox.listRakazoReviews()).find((item) => item.reviewKey === input.reviewKey)?.updatedAt;
+    try {
+      if (target.store === 'appstore') await replyOnAppStore(config.appStore!, target.id, text);
+      else await replyOnPlay(config.play!, target.appId, target.id, text);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      return { ok: false, error: `Failed to post reply to ${STORE_NAMES[target.store]}: ${clip(message, 250)}` };
+    }
+
+    await inbox.setJobValue(directReplyAtKey(input.reviewKey), now);
+    await inbox.setJobValue(problemKey(input.reviewKey), undefined);
+    try {
+      const review = await fetchReview(config, target.store, target.appId, target.id);
+      if (review) await upsert(inbox, config, reviewCard(review, app.name, now));
+    } catch (cause) {
+      console.error(`reviews: refreshing ${input.reviewKey} after MCP reply failed`, cause);
+    }
+    await inbox.clearRakazoReviewPending(input.reviewKey, pendingBefore);
+    return {
+      ok: true,
+      message:
+        target.store === 'appstore'
+          ? `Posted reply to ${app.name} App Store review ${target.id} (Apple may take a moment to publish).`
+          : `Posted reply to ${app.name} Google Play review ${target.id}.`,
+    };
+  } finally {
+    await inbox.releaseJobLease(LEASE);
+  }
 }
 
 /**

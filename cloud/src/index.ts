@@ -6,6 +6,7 @@ import { type } from 'arktype';
 import type { ApiError, CardResponse } from './contract';
 import { secretsMatch, sha256Hex } from './crypto';
 import { Inbox, TOKEN_HASH_HEADER, type Reply } from './inbox';
+import { handleRakazoMcp } from './rakazoMcp';
 import { pullReviews, reviewsConfig, sendReviewReplies } from './reviews';
 import * as schema from './schema';
 
@@ -152,6 +153,33 @@ async function isAdmin(request: Request, env: Env) {
   return secretsMatch(presented, env.ADMIN_SECRET);
 }
 
+async function handleRakazo(request: Request, url: URL, env: Env, inbox: DurableObjectStub<Inbox>) {
+  if (!env.RAKAZO_REVIEWS_TOKEN) return error(503, 'not_configured', 'Rakazo reviews bridge is not configured');
+  const presented = bearer(request);
+  if (!presented || !(await secretsMatch(presented, env.RAKAZO_REVIEWS_TOKEN))) {
+    return error(401, 'unauthorized', 'invalid Rakazo reviews token');
+  }
+  if (url.pathname === '/rakazo/mcp') return handleRakazoMcp(request, env, inbox);
+  if (request.method === 'GET' && url.pathname === '/rakazo/reviews/pending') {
+    return Response.json({ reviews: await inbox.listRakazoReviews() });
+  }
+  if (request.method === 'POST' && url.pathname === '/rakazo/reviews/delivered') {
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return error(400, 'invalid_json', 'body must be JSON');
+    }
+    const record = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : undefined;
+    if (typeof record?.reviewKey !== 'string' || !record.reviewKey || typeof record.updatedAt !== 'string' || !record.updatedAt) {
+      return error(400, 'invalid_body', 'Send { reviewKey, updatedAt }');
+    }
+    await inbox.markRakazoReviewDelivered(record.reviewKey, record.updatedAt);
+    return new Response(null, { status: 204 });
+  }
+  return error(404, 'not_found', 'no such route');
+}
+
 async function syncReviews(env: Env, inbox: DurableObjectStub<Inbox>, { pull }: { pull: boolean }) {
   const config = await reviewsConfig(env);
   if (!config) return;
@@ -170,6 +198,9 @@ export default {
 
     try {
       const inbox = env.INBOX.getByName(INBOX_NAME);
+      if (url.pathname.startsWith('/rakazo/')) {
+        return await handleRakazo(request, url, env, inbox);
+      }
       const adminRoute = admin.match(request.method, url);
       if (adminRoute) {
         return (await isAdmin(request, env)) ? await adminRoute({ request, url, inbox, env, ctx }) : error(401, 'unauthorized', 'admin secret required');
