@@ -8,4 +8,6 @@ interface Env {
   ASC_KEY_ID?: string;
   ASC_PRIVATE_KEY?: string;
   GOOGLE_SERVICE_ACCOUNT?: string;
+  /** Bearer token for Rakazo's store-review bridge and MCP endpoint (/rakazo/*). */
+  RAKAZO_REVIEWS_TOKEN?: string;
 }

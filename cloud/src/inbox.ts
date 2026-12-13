@@ -32,6 +32,32 @@ import type {
 import { newToken, sha256Hex } from './crypto';
 import { sendPush } from './push';
 
+import type { Store } from './stores/review';
+
+export interface RakazoReviewItem {
+  kind: 'store_review';
+  reviewKey: string;
+  store: Store;
+  storeName: string;
+  app: string;
+  appId: string;
+  reviewId: string;
+  rating: number;
+  stars: string;
+  title?: string;
+  text: string;
+  originalText?: string;
+  author?: string;
+  appVersion?: string;
+  device?: string;
+  locale?: string;
+  updatedAt: string;
+  maxReplyLength: number;
+  replyTool: 'reply_to_app_store_review' | 'reply_to_google_play_review';
+}
+
+const RAKAZO_PENDING_PREFIX = 'rakazo.review.pending.';
+const RAKAZO_SEEN_PREFIX = 'rakazo.review.seen.';
 /** Header the Worker uses to pass the caller's token hash on the stream upgrade. */
 export const TOKEN_HASH_HEADER = 'x-apollo-token-hash';
 
@@ -388,6 +414,65 @@ export class Inbox extends DurableObject<Env> {
 
   releaseJobLease(name: string) {
     this.ctx.storage.kv.delete(`job.lease.${name}`);
+  }
+
+  // --- Rakazo store-review bridge queue ----------------------------------
+
+  /**
+   * Queues a review turn for Rakazo unless this exact updatedAt was already
+   * delivered or seeded. `seedOnly` records it as seen and drops any pending
+   * entry (used for old backlog reviews and reviews that already have a reply).
+   */
+  queueRakazoReview(item: RakazoReviewItem, seedOnly: boolean) {
+    this.ctx.storage.transactionSync(() => {
+      const seenKey = `${RAKAZO_SEEN_PREFIX}${item.reviewKey}`;
+      const pendingKey = `${RAKAZO_PENDING_PREFIX}${item.reviewKey}`;
+      const seen = this.ctx.storage.kv.get<string>(seenKey);
+      if (seedOnly) {
+        if (!seen || item.updatedAt >= seen) this.ctx.storage.kv.put(seenKey, item.updatedAt);
+        this.ctx.storage.kv.delete(pendingKey);
+        return;
+      }
+      if (seen === item.updatedAt) return;
+      this.ctx.storage.kv.put(pendingKey, JSON.stringify(item));
+    });
+  }
+
+  listRakazoReviews(): RakazoReviewItem[] {
+    const items: RakazoReviewItem[] = [];
+    for (const [, raw] of this.ctx.storage.kv.list<string>({ prefix: RAKAZO_PENDING_PREFIX })) {
+      items.push(JSON.parse(raw) as RakazoReviewItem);
+    }
+    return items.sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
+  }
+
+  /** Marks a review turn delivered; keeps a newer edit queued if one arrived in between. */
+  markRakazoReviewDelivered(reviewKey: string, updatedAt: string) {
+    this.ctx.storage.transactionSync(() => {
+      const seenKey = `${RAKAZO_SEEN_PREFIX}${reviewKey}`;
+      const pendingKey = `${RAKAZO_PENDING_PREFIX}${reviewKey}`;
+      const seen = this.ctx.storage.kv.get<string>(seenKey);
+      if (!seen || updatedAt >= seen) this.ctx.storage.kv.put(seenKey, updatedAt);
+      const raw = this.ctx.storage.kv.get<string>(pendingKey);
+      if (raw && (JSON.parse(raw) as RakazoReviewItem).updatedAt === updatedAt) {
+        this.ctx.storage.kv.delete(pendingKey);
+      }
+    });
+  }
+
+  /** Clears a pending review after a reply is sent from Apollo or Rakazo. */
+  clearRakazoReviewPending(reviewKey: string, updatedAt?: string) {
+    this.ctx.storage.transactionSync(() => {
+      const seenKey = `${RAKAZO_SEEN_PREFIX}${reviewKey}`;
+      const pendingKey = `${RAKAZO_PENDING_PREFIX}${reviewKey}`;
+      const raw = this.ctx.storage.kv.get<string>(pendingKey);
+      const version = updatedAt ?? (raw ? (JSON.parse(raw) as RakazoReviewItem).updatedAt : undefined);
+      if (version) {
+        const seen = this.ctx.storage.kv.get<string>(seenKey);
+        if (!seen || version >= seen) this.ctx.storage.kv.put(seenKey, version);
+      }
+      this.ctx.storage.kv.delete(pendingKey);
+    });
   }
 
   // --- Devices and tokens -------------------------------------------------
