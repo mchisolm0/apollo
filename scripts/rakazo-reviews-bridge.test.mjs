@@ -45,6 +45,22 @@ test('does not acknowledge when Rakazo ignores or fails delivery', async () => {
     ),
     /no active webhook routine/,
   );
+  await assert.rejects(
+    postReviewToRakazo(
+      { url: 'http://rakazo.test/webhook', secret: 'sec' },
+      item,
+      async () => new Response('<html>login</html>', { status: 200 }),
+    ),
+    /unexpected webhook response/,
+  );
+  await assert.rejects(
+    postReviewToRakazo(
+      { url: 'http://rakazo.test/webhook', secret: 'sec' },
+      item,
+      async () => new Response(JSON.stringify({ ok: false }), { status: 200 }),
+    ),
+    /unexpected webhook response/,
+  );
 
   const acked = [];
   const bridge = createReviewsBridge({
@@ -67,7 +83,7 @@ test('sends Idempotency-Key derived from reviewKey and updatedAt', async () => {
     item,
     async (_url, init) => {
       seenHeaders = init.headers;
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, messageId: 'msg-1', runId: 'run-1', seq: 1 }), { status: 200 });
     },
   );
   assert.equal(seenHeaders.Authorization, 'Bearer sec');

@@ -47,10 +47,15 @@ export async function postReviewToRakazo({ url, secret }, item, fetchImpl = glob
     body: JSON.stringify(item),
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
-  const result = await response.json().catch(() => ({}));
+  const result = await response.json().catch(() => null);
   // why: Rakazo answers 200 with `ignored` when the bot has no active webhook routine, dropping the event.
-  if (result.ignored) throw new Error('the Rakazo bot has no active webhook routine');
+  if (result && typeof result === 'object' && result.ignored) {
+    throw new Error('the Rakazo bot has no active webhook routine');
+  }
   if (!response.ok) throw new Error(`Rakazo answered ${response.status}`);
+  if (!result || typeof result !== 'object' || result.ok !== true || typeof result.messageId !== 'string') {
+    throw new Error('Rakazo returned an unexpected webhook response');
+  }
 }
 
 export async function ackDeliveredReview({ url, token }, item, fetchImpl = globalThis.fetch) {
