@@ -141,8 +141,11 @@ export async function pullReviews(inbox: InboxStub, config: ReviewsConfig, now =
           if (age > KEEP_FOR) continue;
           const problem = await inbox.jobText(problemKey(reviewKey(review)));
           await upsert(inbox, config, reviewCard(review, app.name, now, problem));
+          const replyCoversReview = Boolean(
+            review.reply && (!review.reply.at || Date.parse(review.reply.at) >= Date.parse(review.updatedAt)),
+          );
           await inbox.queueRakazoReview(rakazoReviewItem(review, app.name), {
-            alreadyReplied: Boolean(review.reply),
+            alreadyReplied: replyCoversReview,
             isBacklog: age > PUSH_WITHIN,
           });
         }
@@ -192,17 +195,13 @@ async function sendReply(inbox: InboxStub, config: ReviewsConfig, event: ReplyEv
   }
   await inbox.setJobValue(problemKey(event.key), problem);
   if (!connected) return true;
-  let refreshedUpdatedAt: string | undefined;
   try {
     const review = await fetchReview(config, target.store, target.appId, target.id);
-    if (review) {
-      refreshedUpdatedAt = review.updatedAt;
-      await upsert(inbox, config, reviewCard(review, app.name, now, problem));
-    }
+    if (review) await upsert(inbox, config, reviewCard(review, app.name, now, problem));
   } catch (cause) {
     console.error(`reviews: refreshing ${event.key} failed`, cause);
   }
-  if (!problem) await inbox.clearRakazoReviewPending(event.key, refreshedUpdatedAt ?? pendingBefore);
+  if (!problem) await inbox.clearRakazoReviewPending(event.key, pendingBefore);
   return true;
 }
 
@@ -261,17 +260,13 @@ export async function replyToStoreReview(
 
     await inbox.setJobValue(directReplyAtKey(input.reviewKey), now);
     await inbox.setJobValue(problemKey(input.reviewKey), undefined);
-    let refreshedUpdatedAt: string | undefined;
     try {
       const review = await fetchReview(config, target.store, target.appId, target.id);
-      if (review) {
-        refreshedUpdatedAt = review.updatedAt;
-        await upsert(inbox, config, reviewCard(review, app.name, now));
-      }
+      if (review) await upsert(inbox, config, reviewCard(review, app.name, now));
     } catch (cause) {
       console.error(`reviews: refreshing ${input.reviewKey} after MCP reply failed`, cause);
     }
-    await inbox.clearRakazoReviewPending(input.reviewKey, refreshedUpdatedAt ?? pendingBefore);
+    await inbox.clearRakazoReviewPending(input.reviewKey, pendingBefore);
     return {
       ok: true,
       message:
